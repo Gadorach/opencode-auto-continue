@@ -1,0 +1,165 @@
+# opencode-auto-continue
+
+Automatically sends a prompt when an OpenCode session goes idle. Activation is
+**per chat**: turning it on for one session never turns it on for another, and
+each chat has its own control in OpenCode Desktop.
+
+A V2 port of [`hjzccc/opencode-auto-continue`](https://github.com/hjzccc/opencode-auto-continue),
+which is a V1 plugin and does not run on OpenCode 2.x. This version targets the
+V2 plugin API and adds a Desktop GUI.
+
+## Why this exists
+
+Measured on OpenCode 2.0.22 / 2.2.6 / 2.3.2, loading each package and reading
+`/api/plugin`:
+
+| package | result |
+| --- | --- |
+| `opencode-auto-continue` (hjzccc, 0.1.1) | **failed**: "Plugin must export a default definition with an id and an effect or setup function" |
+| `@dracondev/opencode-auto-continue` | **failed**: same |
+| `@voladors/opencode-auto-continue` | **failed**: same |
+| `bacluc-opencode-keep-running` | **failed**: same |
+| `opencode-auto-resume` | loads, no GUI |
+
+`opencode-keep-running` is also deprecated by its author. Every `auto-continue`
+build is a V1 plugin, so none of them run on OpenCode 2.
+
+## Install
+
+Clone this repository anywhere, install its dependencies once, then point
+`plugins` at the directory:
+
+```jsonc
+// ~/.config/opencode/opencode.jsonc
+{
+  "plugins": ["/absolute/path/to/opencode-auto-continue"]
+}
+```
+
+The server part needs no `node_modules` at runtime — it imports only Node
+built-ins. The GUI bundle (`gui-experimental.cjs`) is committed prebuilt.
+
+## Turn it on per chat
+
+Every session gets a pill in its composer row:
+
+```
+[ Auto continue off ]
+```
+
+Click it, then **Turn on for this session**. The menu also has **Ignore
+subagents for this session**, and a shortcut to the settings page.
+
+- **Immediate:** an already-idle chat is armed right away; a running chat is
+  left alone until its next idle.
+- **Subagent aware by default:** a chat waits while it or any of its child
+  sessions is still running, because the child can still feed results back.
+- **Ignore subagents:** per chat, for cases where you want the parent to keep
+  going regardless. Subagent sessions themselves are never continued.
+
+Other ways to reach the same switch:
+
+- Command palette: **Toggle Auto Continue for this session**.
+- RPC `auto-continue.settings/setSession` with
+  `{ sessionID, enabled, ignoreSubagents? }`.
+- Settings > Auto Continue: counts, **Turn all off**, and live diagnostics.
+
+## The consecutive limit
+
+A **burst** is the run of automatic prompts after your last message.
+
+- Hitting `maxConsecutive` stops the burst; the session stays enabled.
+- **One message from you resets the burst**, so raising the limit is not
+  needed after you reply.
+- **Changing the limit also restarts a stopped burst**, so raising it takes
+  effect immediately.
+- Disabling and re-enabling a chat starts a fresh burst.
+
+The reset uses the `prompt` hook (any admitted prompt that is not the plugin's
+own, with a 2 s grace window), plus `session.status` busy events as a fallback.
+A chat is never left permanently stuck at the cap because an event was missed.
+
+## Triggers
+
+A continue is armed by whichever happens first:
+
+1. the `experimental.idle` hook — authoritative; it reports `background` work
+   (running subagents and shells) and the server re-runs it when that work
+   finishes
+2. `session.status` → `idle`
+3. `session.idle`
+4. a server-side sweep every 15 s (option `heartbeatMs`)
+
+`session.idle` is not emitted reliably on every build, so the hook and the
+sweep carry the feature. Before sending, the engine re-checks `time.busy` vs
+`time.idle`, the background count, and a fresh child list.
+
+A hook-reported subagent count is only trusted for 10 s (option
+`backgroundTrustMs`) and is then re-verified, so a stale observation cannot
+block a chat forever. A new message from you also clears it.
+
+**One instance per location.** OpenCode loads the plugin once per location and
+every instance receives every location's events. Each instance ignores events
+and sessions from other locations, so only the owner of a chat can act.
+
+## Settings
+
+**Settings > Auto Continue** holds the shared defaults:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| Continue message | `continue` | Text sent to the agent |
+| Delay (seconds) | 10 | Wait after idle before sending |
+| Consecutive limit | 5 | Automatic prompts per burst (1–100) |
+
+Files: `~/.config/opencode/auto-continue.json`
+(`$XDG_CONFIG_HOME/opencode/auto-continue.json` when set).
+
+```json
+{
+  "message": "continue",
+  "cooldownMs": 10000,
+  "maxConsecutive": 5,
+  "sessions": {
+    "ses_abc123": { "ignoreSubagents": false }
+  }
+}
+```
+
+The older array form (`"sessions": ["ses_abc123"]`) is still read and is
+migrated on the next write.
+
+## Diagnostics
+
+Settings > Auto Continue > Status shows exactly why something did or did not
+fire:
+
+- **Engine events** — events received since the server loaded the plugin. Zero
+  means the stream is not reaching it.
+- **Last event / idle / sent at**
+- **Last action** — e.g. `armed ses_… in 10s`, `sent "continue" (2/5)`,
+  `waiting ses_…: subagent ses_… running`, `burst reset for ses_…`.
+
+## Development
+
+```sh
+bun install
+bun test        # 23 tests: per-session gate, subagent gate, burst limits, triggers, RPC
+bunx vite build # rebuild gui-experimental.cjs
+rm -rf node_modules
+```
+
+Layout:
+
+```
+server.ts             server part: idle detection, per-chat gate, cooldown, burst cap
+rpc.ts                RPC contract shared by both parts
+gui.tsx               Desktop GUI: composer pill, palette commands, settings page
+gui-experimental.cjs  built GUI bundle (committed)
+test/engine.test.ts   state-machine tests
+vite.config.ts        GUI bundle build
+```
+
+## License
+
+MIT
