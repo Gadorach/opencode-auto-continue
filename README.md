@@ -110,7 +110,7 @@ and sessions from other locations, so only the owner of a chat can act.
 | --- | --- | --- |
 | Continue message | `continue` | Text sent to the agent |
 | Delay (seconds) | 10 | Wait after idle before sending |
-| Consecutive limit | 5 | Automatic prompts per burst (1–100) |
+| Consecutive limit | 5 | Automatic prompts per burst (1–100000) |
 
 Files: `~/.config/opencode/auto-continue.json`
 (`$XDG_CONFIG_HOME/opencode/auto-continue.json` when set).
@@ -144,7 +144,7 @@ fire:
 
 ```sh
 bun install
-bun test        # 23 tests: per-session gate, subagent gate, burst limits, triggers, RPC
+bun test        # 24 tests: per-session gate, subagent gate, burst limits, triggers, RPC
 bunx vite build # rebuild gui-experimental.cjs
 rm -rf node_modules
 ```

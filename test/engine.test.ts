@@ -487,6 +487,20 @@ describe("auto-continue engine", () => {
     await h.stop()
   })
 
+  test("accepts large consecutive limits", async () => {
+    settingsHome({ maxConsecutive: 50_000, sessions: [] })
+    const h = await harness()
+
+    expect((await h.rpc.get()).maxConsecutive).toBe(50_000)
+
+    await h.rpc.set({ message: "continue", cooldownMs: 1000, maxConsecutive: 100_000 })
+    expect((await h.rpc.get()).maxConsecutive).toBe(100_000)
+
+    await h.rpc.set({ message: "continue", cooldownMs: 1000, maxConsecutive: 5_000_000 })
+    expect((await h.rpc.get()).maxConsecutive).toBe(100_000) // clamped, not rejected
+    await h.stop()
+  })
+
   test("deleting a session drops its activation", async () => {
     const home = settingsHome({ sessions: ["s1"] })
     const h = await harness()

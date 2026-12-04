@@ -27,6 +27,9 @@ const DEFAULTS = {
   maxConsecutive: 5,
 }
 
+/** Upper bound accepted from configuration. */
+const MAX_CONSECUTIVE_LIMIT = 100_000
+
 const MAX_SESSIONS = 500
 const LOG_PREFIX = "[auto-continue]"
 
@@ -97,7 +100,7 @@ function normalize(raw: unknown): Stored {
     message:
       typeof value.message === "string" && value.message.trim() ? value.message : DEFAULTS.message,
     cooldownMs: clampInt(value.cooldownMs, 1_000, 600_000, DEFAULTS.cooldownMs),
-    maxConsecutive: clampInt(value.maxConsecutive, 1, 100, DEFAULTS.maxConsecutive),
+    maxConsecutive: clampInt(value.maxConsecutive, 1, MAX_CONSECUTIVE_LIMIT, DEFAULTS.maxConsecutive),
     sessions: normalizeSessions(value.sessions),
   }
 }
