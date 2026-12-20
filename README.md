@@ -26,8 +26,7 @@ build is a V1 plugin, so none of them run on OpenCode 2.
 
 ## Install
 
-Clone this repository anywhere, install its dependencies once, then point
-`plugins` at the directory:
+Clone this repository anywhere and point `plugins` at the directory:
 
 ```jsonc
 // ~/.config/opencode/opencode.jsonc
@@ -36,12 +35,20 @@ Clone this repository anywhere, install its dependencies once, then point
 }
 ```
 
-The server part needs no `node_modules` at runtime — it imports only Node
-built-ins. The GUI bundle (`gui-experimental.cjs`) is committed prebuilt.
+No build or dependency installation is needed to use the plugin. Version 2.1
+targets OpenCode Desktop 2.6.5 (GUI contract 1.22). Desktop now loads
+`gui/plugin.toml` and `gui/init.ts` directly. It no longer loads the old
+Electron `.cjs` interface.
+
+If upgrading an existing checkout, keep your current plugin path and settings.
+Approve **Auto Continue** when Desktop prompts, or enable it under **Settings >
+Extensions > Plugins** on the local server. The `server-rpc` permission lets the
+controls read and update settings through the server plugin. Desktop can ask
+again when the plugin files change.
 
 ## Turn it on per chat
 
-Every session gets a pill in its composer row:
+Each top-level chat on the local server gets a pill above its composer:
 
 ```
 [ Auto continue off ]
@@ -144,9 +151,8 @@ fire:
 
 ```sh
 bun install
-bun test        # 24 tests: per-session gate, subagent gate, burst limits, triggers, RPC
-bunx vite build # rebuild gui-experimental.cjs
-rm -rf node_modules
+bun run typecheck
+bun test
 ```
 
 Layout:
@@ -154,10 +160,10 @@ Layout:
 ```
 server.ts             server part: idle detection, per-chat gate, cooldown, burst cap
 rpc.ts                RPC contract shared by both parts
-gui.tsx               Desktop GUI: composer pill, palette commands, settings page
-gui-experimental.cjs  built GUI bundle (committed)
+gui/plugin.toml       Desktop manifest and capabilities
+gui/init.ts           Desktop GUI: composer pill, palette commands, settings page
 test/engine.test.ts   state-machine tests
-vite.config.ts        GUI bundle build
+test/gui.test.ts      Desktop controls and RPC tests
 ```
 
 ## License

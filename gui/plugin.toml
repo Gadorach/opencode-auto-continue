@@ -1,0 +1,8 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "auto-continue"
+name = "Auto Continue"
+version = "2.1.0"
+contract = "1.22"
+entry = "init.ts"
+description = "Send a follow-up when an enabled chat goes idle."
+capabilities = ["server-rpc"]
