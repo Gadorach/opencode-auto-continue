@@ -35,7 +35,7 @@ Clone this repository anywhere and point `plugins` at the directory:
 }
 ```
 
-No build or dependency installation is needed to use the plugin. Version 2.1
+No build or dependency installation is needed to use the plugin. Version 2.2
 targets OpenCode Desktop 2.6.5 (GUI contract 1.22). Desktop now loads
 `gui/plugin.toml` and `gui/init.ts` directly. It no longer loads the old
 Electron `.cjs` interface.
@@ -54,8 +54,9 @@ Each top-level chat on the local server gets a pill above its composer:
 [ Auto continue off ]
 ```
 
-Click it, then **Turn on for this session**. The menu also has **Ignore
-subagents for this session**, and a shortcut to the settings page.
+Click it, then **Turn on for this session** or **Turn on and ignore subagents**.
+While enabled, the menu lets you switch between **Ignore subagents for this
+session** and **Wait for subagents again**.
 
 - **Immediate:** an already-idle chat is armed right away; a running chat is
   left alone until its next idle.
@@ -70,6 +71,27 @@ Other ways to reach the same switch:
 - RPC `auto-continue.settings/setSession` with
   `{ sessionID, enabled, ignoreSubagents? }`.
 - Settings > Auto Continue: counts, **Turn all off**, and live diagnostics.
+
+## Usage limits
+
+When OpenCode reports a rate limit (HTTP 429), exhausted quota, or usage limit,
+Auto Continue cancels pending prompts for that chat. The composer shows
+**Auto continue paused** and its menu shows the earliest retry time in UTC.
+Ignoring subagents leaves the usage pause in effect.
+
+- If the provider supplies a reset time or retry delay, the plugin waits for it.
+- Otherwise, **Settings > Auto Continue > Usage limit retry interval** sets the
+  wait. Enter whole minutes, hours, or days, for example `30m`, `2h`, or `1d`.
+  The default is `15m`. A number without a unit means minutes.
+- After the wait, the next idle check and normal cooldown allow one configured
+  prompt. This is a real model request and counts toward the consecutive limit.
+  Another usage error starts a new wait. A successful turn, including a manual
+  message, clears the pause.
+
+The plugin relies on provider errors reported by OpenCode. It does not query
+account balances or change OpenCode's own retry policy. Other chats keep their
+own schedules. The plugin saves pause timestamps with the chat's settings so a
+reload preserves the wait. Disabling the chat removes those settings.
 
 ## The consecutive limit
 
@@ -118,6 +140,7 @@ and sessions from other locations, so only the owner of a chat can act.
 | Continue message | `continue` | Text sent to the agent |
 | Delay (seconds) | 10 | Wait after idle before sending |
 | Consecutive limit | 5 | Automatic prompts per burst (1–100000) |
+| Usage limit retry interval | `15m` | Wait when no reset is reported (1 minute to 365 days) |
 
 Files: `~/.config/opencode/auto-continue.json`
 (`$XDG_CONFIG_HOME/opencode/auto-continue.json` when set).
@@ -127,6 +150,7 @@ Files: `~/.config/opencode/auto-continue.json`
   "message": "continue",
   "cooldownMs": 10000,
   "maxConsecutive": 5,
+  "usageRetryMinutes": 15,
   "sessions": {
     "ses_abc123": { "ignoreSubagents": false }
   }
@@ -159,11 +183,13 @@ Layout:
 
 ```
 server.ts             server part: idle detection, per-chat gate, cooldown, burst cap
+usage.ts              provider usage errors and retry timing
 rpc.ts                RPC contract shared by both parts
 gui/plugin.toml       Desktop manifest and capabilities
 gui/init.ts           Desktop GUI: composer pill, palette commands, settings page
 test/engine.test.ts   state-machine tests
 test/gui.test.ts      Desktop controls and RPC tests
+test/usage.test.ts    usage-limit detection and reset times
 ```
 
 ## License

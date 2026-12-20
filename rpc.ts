@@ -14,6 +14,7 @@ const defaultsSchema = {
     message: { type: "string" },
     cooldownMs: { type: "integer" },
     maxConsecutive: { type: "integer" },
+    usageRetryMinutes: { type: "integer" },
   },
   required: ["message", "cooldownMs", "maxConsecutive"],
   additionalProperties: false,
@@ -38,11 +39,21 @@ const stateSchema = {
     message: { type: "string" },
     cooldownMs: { type: "integer" },
     maxConsecutive: { type: "integer" },
+    usageRetryMinutes: { type: "integer" },
+    usagePauses: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: { sessionID: { type: "string" }, retryAt: { type: "integer" } },
+        required: ["sessionID", "retryAt"],
+        additionalProperties: false,
+      },
+    },
     sessions: { type: "array", items: { type: "string" } },
     ignoreSubagents: { type: "array", items: { type: "string" } },
     debug: debugSchema,
   },
-  required: ["message", "cooldownMs", "maxConsecutive", "sessions", "ignoreSubagents", "debug"],
+  required: ["message", "cooldownMs", "maxConsecutive", "usageRetryMinutes", "usagePauses", "sessions", "ignoreSubagents", "debug"],
   additionalProperties: false,
 } as const
 
@@ -83,6 +94,7 @@ export type AutoContinueDefaults = {
   message: string
   cooldownMs: number
   maxConsecutive: number
+  usageRetryMinutes: number
 }
 
 export type AutoContinueDebug = {
@@ -94,6 +106,7 @@ export type AutoContinueDebug = {
 }
 
 export type AutoContinueState = AutoContinueDefaults & {
+  usagePauses: { sessionID: string; retryAt: number }[]
   /** Session IDs currently allowed to auto-continue. */
   sessions: string[]
   /** Session IDs that continue even while their subagents run. */

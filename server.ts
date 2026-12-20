@@ -20,11 +20,13 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { AutoContinueRpc, type AutoContinueDebug, type AutoContinueState } from "./rpc.ts"
+import { retryAt, usagePause, type UsagePause } from "./usage.ts"
 
 const DEFAULTS = {
   message: "continue",
   cooldownMs: 10_000,
   maxConsecutive: 5,
+  usageRetryMinutes: 15,
 }
 
 /** Upper bound accepted from configuration. */
@@ -63,11 +65,12 @@ function clampInt(value: unknown, min: number, max: number, fallback: number) {
   return Math.min(max, Math.max(min, Math.round(value)))
 }
 
-type SessionOptions = { ignoreSubagents: boolean }
+type SessionOptions = { ignoreSubagents: boolean; usagePause?: UsagePause }
 type Stored = {
   message: string
   cooldownMs: number
   maxConsecutive: number
+  usageRetryMinutes: number
   sessions: Record<string, SessionOptions>
 }
 
@@ -82,6 +85,13 @@ function normalizeSessions(value: unknown): Record<string, SessionOptions> {
     if (Object.keys(out).length >= MAX_SESSIONS) return
     const entry = (options && typeof options === "object" ? options : {}) as Record<string, unknown>
     out[id] = { ignoreSubagents: entry.ignoreSubagents === true }
+    const pause = entry.usagePause as UsagePause | undefined
+    if (pause && Number.isSafeInteger(pause.detectedAt) && pause.detectedAt > 0) {
+      out[id].usagePause = { detectedAt: pause.detectedAt }
+      if (pause.resetAt && Number.isSafeInteger(pause.resetAt) && pause.resetAt > pause.detectedAt) {
+        out[id].usagePause.resetAt = pause.resetAt
+      }
+    }
   }
 
   if (Array.isArray(value)) {
@@ -101,6 +111,7 @@ function normalize(raw: unknown): Stored {
       typeof value.message === "string" && value.message.trim() ? value.message : DEFAULTS.message,
     cooldownMs: clampInt(value.cooldownMs, 1_000, 600_000, DEFAULTS.cooldownMs),
     maxConsecutive: clampInt(value.maxConsecutive, 1, MAX_CONSECUTIVE_LIMIT, DEFAULTS.maxConsecutive),
+    usageRetryMinutes: clampInt(value.usageRetryMinutes, 1, 525600, DEFAULTS.usageRetryMinutes),
     sessions: normalizeSessions(value.sessions),
   }
 }
@@ -129,6 +140,11 @@ function ignoresSubagents(settings: Stored, sessionID: string) {
   return settings.sessions[sessionID]?.ignoreSubagents === true
 }
 
+function paused(settings: Stored, sessionID: string) {
+  const pause = settings.sessions[sessionID]?.usagePause
+  return pause && retryAt(pause, settings.usageRetryMinutes) > Date.now()
+}
+
 function enabledIDs(settings: Stored) {
   return Object.keys(settings.sessions)
 }
@@ -143,6 +159,13 @@ function toState(settings: Stored): AutoContinueState {
     message: settings.message,
     cooldownMs: settings.cooldownMs,
     maxConsecutive: settings.maxConsecutive,
+    usageRetryMinutes: settings.usageRetryMinutes,
+    usagePauses: enabledIDs(settings).flatMap(sessionID => {
+      const pause = settings.sessions[sessionID].usagePause
+      return pause && paused(settings, sessionID)
+        ? [{ sessionID, retryAt: retryAt(pause, settings.usageRetryMinutes) }]
+        : []
+    }),
     sessions: enabledIDs(settings),
     ignoreSubagents: ignoreIDs(settings),
     debug: { ...debug },
@@ -165,7 +188,8 @@ type SessionState = {
   /** The limit that stopped this burst, so a changed limit restarts it. */
   limitAtStop: number | undefined
   expectBusy: boolean
-  expectBusy: boolean
+  checkedFailure?: number
+  checking?: boolean
   /**
    * Timestamp until which an admitted prompt is assumed to be ours. The prompt
    * hook fires during admission, slightly outside our own await, so a short
@@ -262,6 +286,49 @@ export default {
       }
     }
 
+    // Persist only timestamps. The same failure can be reported by retry, step
+    // and execution events, with reset information present on just one of them.
+    const pauseForUsage = (sessionID: string, error: unknown, detectedAt = Date.now()) => {
+      const pause = usagePause(error, detectedAt)
+      if (!pause) return false
+      const settings = readSettings()
+      if (!isEnabled(settings, sessionID)) return false
+      const previous = settings.sessions[sessionID].usagePause
+      if (previous?.resetAt && previous.resetAt > detectedAt) {
+        pause.resetAt = Math.max(previous.resetAt, pause.resetAt ?? 0)
+      }
+      const until = retryAt(pause, settings.usageRetryMinutes)
+      if (until <= Date.now()) return false
+      const state = stateOf(sessionID)
+      state.generation++
+      clearTimer(state)
+      settings.sessions[sessionID].usagePause = pause
+      writeSettings(settings)
+      note(`usage limit for ${sessionID}: retry after ${new Date(until).toISOString()}`)
+      return true
+    }
+
+    const clearUsagePause = (sessionID: string) => {
+      const settings = readSettings()
+      if (!settings.sessions[sessionID]?.usagePause) return
+      delete settings.sessions[sessionID].usagePause
+      writeSettings(settings)
+      note(`usage available for ${sessionID}`)
+    }
+
+    // Recover a failure that happened before activation or while the plugin was
+    // unloaded. Read context once per failed turn, never on ordinary idle turns.
+    const checkFailure = async (sessionID: string, info: any, state: SessionState) => {
+      if (info.outcome !== "failed" || !ctx.session.context) return false
+      const at = new Date(info.time?.idle ?? info.time?.updated).getTime()
+      if (!Number.isFinite(at) || at === state.checkedFailure) return false
+      const result = await ctx.session.context({ sessionID })
+      const messages: any[] = result?.data ?? result
+      const latest = messages.slice().reverse().find(m => m.type === "idle" || m.type === "assistant")
+      state.checkedFailure = at
+      return pauseForUsage(sessionID, latest?.error, at)
+    }
+
     /**
      * A burst ends at `maxConsecutive`. Raising the setting must resume the
      * session, so the cap is only honoured while it is the same value that
@@ -306,6 +373,7 @@ export default {
         note(`skip ${sessionID}: not enabled`)
         return
       }
+      if (paused(settings, sessionID)) return
       if (limitReached(state, settings, sessionID)) {
         note(`skip ${sessionID}: consecutive limit ${settings.maxConsecutive}`)
         return
@@ -331,6 +399,7 @@ export default {
           note(`skip ${sessionID}: still running`)
           return
         }
+        if (!settings.sessions[sessionID].usagePause && await checkFailure(sessionID, info, state)) return
       } catch (error) {
         note(`skip ${sessionID}: lookup failed (${messageOf(error)})`)
         return
@@ -359,6 +428,16 @@ export default {
         }
       }
 
+      // A limit, user prompt, disable or reload can arrive during the async checks.
+      const current = readSettings()
+      if (state.generation !== generation || sessions.get(sessionID) !== state ||
+          !isEnabled(current, sessionID) || paused(current, sessionID)) return
+      if (current.sessions[sessionID].usagePause) {
+        // Reserve one retry. If its result never arrives, the heartbeat must
+        // still respect the interval instead of sending on every sweep.
+        current.sessions[sessionID].usagePause = { detectedAt: Date.now() }
+        writeSettings(current)
+      }
       state.consecutive += 1
       state.sendingUntil = Date.now() + 2_000
       state.expectBusy = true
@@ -369,7 +448,7 @@ export default {
       } catch (error) {
         state.expectBusy = false
         state.consecutive = Math.max(0, state.consecutive - 1)
-        note(`prompt failed: ${messageOf(error)}`)
+        if (!pauseForUsage(sessionID, error)) note(`prompt failed: ${messageOf(error)}`)
       }
     }
 
@@ -383,7 +462,7 @@ export default {
 
       const settings = readSettings()
       // Per-session gate: the session must have been enabled explicitly.
-      if (!isEnabled(settings, sessionID)) return
+      if (!isEnabled(settings, sessionID) || paused(settings, sessionID)) return
       if (limitReached(state, settings, sessionID)) {
         note(`skip ${sessionID}: consecutive limit ${settings.maxConsecutive}`)
         return
@@ -391,7 +470,10 @@ export default {
 
       state.timer = setTimeout(() => {
         state.timer = undefined
+        state.checking = true
         void fire(sessionID, generation)
+          .catch(error => note(`continue failed: ${messageOf(error)}`))
+          .finally(() => { state.checking = false })
       }, settings.cooldownMs)
       // Do not keep the process alive only for a pending continue.
       ;(state.timer as any)?.unref?.()
@@ -432,9 +514,10 @@ export default {
     if (ctx.rpc?.register) {
       await ctx.rpc.register(AutoContinueRpc, {
         get: async () => stateResponse(),
-        set: async (input: { message: string; cooldownMs: number; maxConsecutive: number }) => {
+        set: async (input: { message: string; cooldownMs: number; maxConsecutive: number; usageRetryMinutes?: number }) => {
           const current = readSettings()
           writeSettings({
+            usageRetryMinutes: current.usageRetryMinutes,
             ...input,
             sessions: current.sessions,
           })
@@ -453,6 +536,7 @@ export default {
 
           if (input.enabled) {
             next[input.sessionID] = {
+              ...current,
               ignoreSubagents: input.ignoreSubagents ?? current?.ignoreSubagents ?? false,
             }
           } else {
@@ -474,7 +558,11 @@ export default {
           } else {
             note(`disabled ${input.sessionID}`)
             const state = sessions.get(input.sessionID)
-            if (state) clearTimer(state)
+            if (state) {
+              state.generation++
+              state.checkedFailure = undefined
+              clearTimer(state)
+            }
           }
           return stateResponse()
         },
@@ -496,7 +584,7 @@ export default {
           )
           state.background = subagents.length
           state.backgroundAt = Date.now()
-          if (subagents.length > 0) {
+          if (subagents.length > 0 && !ignoresSubagents(readSettings(), sessionID)) {
             clearTimer(state)
             note(`waiting ${sessionID}: ${subagents.length} subagent(s) running`)
             return
@@ -515,6 +603,7 @@ export default {
           if (!sessionID) return
           const state = stateOf(sessionID)
           if (Date.now() < state.sendingUntil) return
+          state.generation++
           state.consecutive = 0
           state.limitAtStop = undefined
           state.expectBusy = false
@@ -541,7 +630,7 @@ export default {
       const settings = readSettings()
       for (const sessionID of enabledIDs(settings)) {
         const state = sessions.get(sessionID)
-        if (state?.timer !== undefined) continue
+        if (state?.timer !== undefined || state?.checking || paused(settings, sessionID)) continue
         if (state && limitReached(state, settings, sessionID)) continue
         try {
           const info = await ctx.session.get({ sessionID })
@@ -586,6 +675,29 @@ export default {
 
           // Every instance sees every location's events; only the owner reacts.
           if (!ownsDirectory(event.location?.directory)) continue
+
+          if (event.type === "session.execution.failed" || event.type === "session.step.failed" ||
+              event.type === "session.retry.scheduled" || event.type === "session.compaction.failed") {
+            if (event.data?.sessionID) {
+              try {
+                pauseForUsage(event.data.sessionID, event.data.error, event.created ?? Date.now())
+              } catch (error) {
+                note(`could not save usage pause: ${messageOf(error)}`)
+              }
+            }
+            continue
+          }
+
+          if (event.type === "session.execution.succeeded") {
+            if (event.data?.sessionID) {
+              try {
+                clearUsagePause(event.data.sessionID)
+              } catch (error) {
+                note(`could not clear usage pause: ${messageOf(error)}`)
+              }
+            }
+            continue
+          }
 
           if (event.type === "session.idle") {
             const sessionID = event.data?.sessionID

@@ -19,7 +19,8 @@ const { default: setup } = await import("../gui/init")
 async function desktop() {
   const chat = { id: "s1", directory: "C:\\work" }
   const state = {
-    message: "continue", cooldownMs: 10000, maxConsecutive: 1000,
+    message: "continue", cooldownMs: 10000, maxConsecutive: 1000, usageRetryMinutes: 15,
+    usagePauses: [] as { sessionID: string; retryAt: number }[],
     sessions: [] as string[], ignoreSubagents: [] as string[], debug: { eventsSeen: 10 },
   }
   const calls: any[] = []
@@ -101,9 +102,39 @@ test("settings preserve edits during refresh, save milliseconds and turn off all
   state.sessions = ["s1", "s2"]
   await tick()
   await buttons[0].onPress()
-  expect(calls.at(-1).input).toEqual({ message: "continue", cooldownMs: 1500, maxConsecutive: 1000 })
+  expect(calls.at(-1).input).toEqual({ message: "continue", cooldownMs: 1500, maxConsecutive: 1000, usageRetryMinutes: 15 })
   await render()[3][0].control.onPress()
   expect(state.sessions).toEqual([])
+})
+
+test("usage retry intervals accept minutes, hours or days and reject unsafe values", async () => {
+  const { render, calls } = await desktop()
+  const [, fields, buttons] = render()
+  const editor = fields[3].control.editor
+  expect(editor.Text()).toBe("15m")
+  for (const [input, minutes] of [["7m", 7], ["3h", 180], ["2d", 2880]]) {
+    editor.SetText(input)
+    await buttons[0].onPress()
+    expect(calls.at(-1).input.usageRetryMinutes).toBe(minutes)
+  }
+  const count = calls.length
+  for (const invalid of ["0m", "1s", "366d", "-1", ""]) {
+    editor.SetText(invalid)
+    await buttons[0].onPress()
+  }
+  expect(calls.length).toBe(count)
+})
+
+test("a usage pause remains visible with ignore subagents enabled", async () => {
+  const { state, show, tick } = await desktop()
+  await show().rows[1].run()
+  expect(state.ignoreSubagents).toEqual(["s1"])
+  state.usagePauses = [{ sessionID: "s1", retryAt: Date.UTC(2031, 0, 1) }]
+  await tick()
+  expect(show().label).toBe("Auto continue paused")
+  expect(show().rows[1].label).toBe("Wait for subagents again")
+  expect(show().rows[2].detail).toBe("2031-01-01 00:00 UTC")
+  expect(show("s2").label).toBe("Auto continue off")
 })
 
 test("failed writes show the connection error instead of reporting success", async () => {

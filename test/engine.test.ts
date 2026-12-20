@@ -5,11 +5,12 @@ import { join } from "node:path"
 
 const previousConfigHome = process.env.XDG_CONFIG_HOME
 
-type SessionEntry = { ignoreSubagents?: boolean }
+type SessionEntry = { ignoreSubagents?: boolean; usagePause?: { detectedAt: number; resetAt?: number } }
 type State = {
   message?: string
   cooldownMs?: number
   maxConsecutive?: number
+  usageRetryMinutes?: number
   sessions?: string[] | Record<string, SessionEntry>
 }
 
@@ -49,6 +50,9 @@ async function harness(
     children?: Record<string, string[]>
     sessionLocation?: string
     backgroundTrustMs?: number
+    failedAt?: number
+    lastError?: object
+    promptError?: object
   } = {},
 ) {
   const prompts: { sessionID: string; text: string }[] = []
@@ -100,9 +104,13 @@ async function harness(
         return {
           id: sessionID,
           parentID,
-          time: timeOf(sessionID),
+          time: options.failedAt ? { idle: options.failedAt } : timeOf(sessionID),
+          outcome: options.failedAt ? "failed" : undefined,
           location: { directory: sessionLocation },
         }
+      },
+      async context() {
+        return { data: [{ type: "idle", outcome: "failed", error: options.lastError }] }
       },
       async list({ parentID }: { parentID?: string } = {}) {
         const ids = parentID ? (children[parentID] ?? []) : []
@@ -123,6 +131,7 @@ async function harness(
       },
       async prompt(input: { sessionID: string; text: string }) {
         prompts.push(input)
+        if (options.promptError) throw options.promptError
       },
     },
   }
@@ -142,6 +151,7 @@ async function harness(
 
   return {
     prompts,
+    push,
     rpc: {
       get: () => handlers.get({}),
       set: (input: any) => handlers.set(input),
@@ -188,6 +198,82 @@ afterEach(() => {
 })
 
 describe("auto-continue engine", () => {
+  test("limits cancel an armed continue and survive reload, settings changes and ignoring children", async () => {
+    settingsHome({ sessions: ["s1"], usageRetryMinutes: 120 })
+    const h = await harness()
+    h.idle()
+    const created = Date.now()
+    h.push({ type: "session.execution.failed", created, data: { sessionID: "s1", error: { status: 429 } } })
+    await wait(30)
+    await h.rpc.setSession("s1", true, true)
+    await h.rpc.set({ message: "go", cooldownMs: 1000, maxConsecutive: 5 })
+    expect((await h.rpc.get()).usagePauses).toEqual([{ sessionID: "s1", retryAt: created + 7200000 }])
+    await h.stop()
+    const next = await harness({ children: { s1: ["child"] }, running: ["child"] })
+    next.fireIdleHook([{ kind: "subagent" }])
+    next.idle()
+    next.userPrompt()
+    await wait(1400)
+    expect(next.prompts).toEqual([])
+    next.push({ type: "session.execution.succeeded", data: { sessionID: "s1" } })
+    await wait(30)
+    expect((await next.rpc.get()).usagePauses).toEqual([])
+    next.fireIdleHook([{ kind: "subagent" }])
+    await wait(1150)
+    expect(next.prompts).toEqual([{ sessionID: "s1", text: "go" }])
+    await next.stop()
+  })
+
+  test("provider reset overrides fallback and other chats continue", async () => {
+    settingsHome({ sessions: ["s1", "s2"], usageRetryMinutes: 1 })
+    const h = await harness()
+    const created = Date.now()
+    h.idle()
+    h.push({ type: "session.step.failed", created, data: { sessionID: "s1",
+      error: { type: "provider.rate-limited", retryAfterMs: 800000 } } })
+    h.push({ type: "session.execution.failed", created, data: { sessionID: "s1", error: { status: 429 } } })
+    h.idle()
+    h.idle("s2")
+    await wait(1200)
+    expect(h.prompts.map(p => p.sessionID)).toEqual(["s2"])
+    expect((await h.rpc.get()).usagePauses).toEqual([{ sessionID: "s1", retryAt: created + 800000 }])
+    await h.stop()
+  })
+
+  test("an expired usage pause permits only one retry until a result arrives", async () => {
+    settingsHome({ sessions: { s1: { usagePause: { detectedAt: Date.now() - 61000 } } }, usageRetryMinutes: 1 })
+    const h = await harness()
+    h.idle()
+    await wait(1200)
+    h.idle()
+    h.statusIdle()
+    await wait(1450)
+    expect(h.prompts.length).toBe(1)
+    expect((await h.rpc.get()).usagePauses[0].retryAt).toBeGreaterThan(Date.now() + 55000)
+    await h.stop()
+  })
+
+  test("enabling after a failed turn recovers its usage pause from context", async () => {
+    settingsHome({})
+    const failedAt = Date.now() - 60000
+    const h = await harness({ failedAt, lastError: { message: "You've hit your usage limit." } })
+    await h.rpc.setSession("s1", true)
+    await wait(1300)
+    expect(h.prompts).toEqual([])
+    expect((await h.rpc.get()).usagePauses).toEqual([{ sessionID: "s1", retryAt: failedAt + 900000 }])
+    await h.stop()
+  })
+
+  test("direct quota rejection does not trigger another heartbeat prompt", async () => {
+    settingsHome({ sessions: ["s1"] })
+    const h = await harness({ promptError: { code: "insufficient_quota" } })
+    h.idle()
+    await wait(2600)
+    expect(h.prompts.length).toBe(1)
+    expect((await h.rpc.get()).usagePauses).toHaveLength(1)
+    await h.stop()
+  })
+
   test("does nothing when no session is enabled", async () => {
     settingsHome({})
     const h = await harness()
